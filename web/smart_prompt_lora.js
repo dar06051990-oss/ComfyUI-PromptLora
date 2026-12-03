@@ -176,8 +176,141 @@ function changeLoraWeight(node, rawName, currentWeight, mouseX, mouseY) {
     setTimeout(() => { input.focus(); input.select(); }, 50);
 }
 
+// Warm only visible video cards. Two background loads at a time; hover never waits.
+function videoPreloader(grid) {
+    const entries = new Map(), queue = new Set(), loading = new Set();
+    let disposed = false;
+    function finish(entry) {
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = null;
+        loading.delete(entry);
+        if (!disposed) pump();
+    }
+    function release(entry) {
+        queue.delete(entry);
+        entry.video.pause();
+        entry.video.removeAttribute('src');
+        entry.video.preload = 'none';
+        entry.video.load();
+        entry.started = false;
+        finish(entry);
+    }
+    function start(entry, urgent = false) {
+        queue.delete(entry);
+        if (entry.started || disposed) return;
+        entry.started = true;
+        entry.video.preload = 'auto';
+        entry.video.src = entry.item.preview_url;
+        if (!urgent) {
+            loading.add(entry);
+            entry.timer = setTimeout(() => {
+                // A slow file must not block the rest of the library.
+                if (!entry.hovered && !entry.focused) release(entry);
+                else finish(entry);
+            }, 6000);
+        }
+        entry.video.load();
+    }
+    function pump() {
+        while (!disposed && loading.size < 2 && queue.size) {
+            const entry = queue.values().next().value;
+            queue.delete(entry);
+            if (entry.visible && !entry.started) start(entry);
+        }
+    }
+    const observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(changes => {
+        for (const change of changes) {
+            const entry = entries.get(change.target);
+            if (!entry) continue;
+            entry.visible = change.isIntersecting;
+            if (entry.visible) {
+                if (entry.item.poster_url && !entry.video.poster) entry.video.poster = entry.item.poster_url;
+                if (!entry.started) queue.add(entry);
+            } else {
+                entry.hovered = false;
+                entry.focused = false;
+                release(entry);
+                entry.video.removeAttribute('poster');
+            }
+        }
+        pump();
+    }, {root:grid, threshold:0.01}) : null;
+    return {
+        add(card, video, item) {
+            const entry = {card, video, item, visible:false, started:false, hovered:false, focused:false, timer:null};
+            entries.set(card, entry);
+            video.addEventListener('loadeddata', () => {
+                if (!entry.started) return;
+                // Keep the decoded frame; let the browser decide how much more to buffer.
+                video.preload = 'metadata';
+                finish(entry);
+            });
+            video.addEventListener('error', () => {
+                finish(entry);
+                if (entry.started) video.style.visibility = item.poster_url ? 'visible' : 'hidden';
+            });
+            const play = () => {
+                if (disposed) return;
+                if (item.poster_url && !video.poster) video.poster = item.poster_url;
+                video.style.visibility = 'visible';
+                start(entry, true);
+                video.play()?.catch(() => {});
+            };
+            const pause = () => { if (!entry.hovered && !entry.focused) video.pause(); };
+            card.addEventListener('pointerenter', () => { entry.hovered = true; play(); });
+            card.addEventListener('pointerleave', () => { entry.hovered = false; pause(); });
+            card.addEventListener('focusin', () => { entry.focused = true; play(); });
+            card.addEventListener('focusout', e => { if (!card.contains(e.relatedTarget)) { entry.focused = false; pause(); } });
+            observer?.observe(card);
+        },
+        dispose() {
+            disposed = true;
+            observer?.disconnect();
+            queue.clear();
+            for (const entry of entries.values()) release(entry);
+            entries.clear();
+        },
+    };
+}
+function releaseVideos(root) {
+    root.querySelectorAll('video').forEach(v => {v.pause(); v.removeAttribute('src'); v.load();});
+}
+function previewMedia(item, styles, hoverTarget = null, preloader = null) {
+    if (item.preview_type !== 'video') {
+        const image = makeElement('img', styles);
+        image.loading = 'lazy'; image.src = item.preview_url;
+        image.onerror = () => image.remove();
+        return image;
+    }
+    const video = makeElement('video', styles);
+    video.muted = true; video.defaultMuted = true;
+    video.playsInline = true; video.loop = true;
+    video.preload = hoverTarget ? 'none' : 'metadata';
+    if (hoverTarget && preloader) {
+        preloader.add(hoverTarget, video, item);
+    } else {
+        if (item.poster_url) video.poster = item.poster_url;
+        video.src = item.preview_url;
+        video.controls = true;
+        video.addEventListener('error', () => {
+            if (item.poster_url) {
+                const image = makeElement('img', styles); image.src = item.poster_url;
+                image.onerror = () => image.remove(); video.replaceWith(image);
+            } else video.remove();
+        }, {once:true});
+    }
+    return video;
+}
+function closeInfoModal(node = null) {
+    const overlay = document.getElementById("spl-info-modal");
+    if (overlay && (!node || overlay._spl_owner === node)) {
+        releaseVideos(overlay);
+        overlay.remove();
+    }
+}
+
 function openInfoModal(lora, node, onSaveCb) {
-    document.getElementById("spl-info-modal")?.remove();
+    closeInfoModal();
 
     const meta = lora.raw_meta || {};
 
@@ -206,6 +339,8 @@ function openInfoModal(lora, node, onSaveCb) {
         alignItems: "center", justifyContent: "center", padding: "20px"
     });
     overlay.id = "spl-info-modal";
+    overlay._spl_owner = node;
+    const closeInfo = () => { releaseVideos(overlay); overlay.remove(); };
 
     const panel = makeElement("div", {
         background: "#222", border: "1px solid #555", borderRadius: "8px",
@@ -218,7 +353,7 @@ function openInfoModal(lora, node, onSaveCb) {
     const header = makeElement("div", { padding: "15px", borderBottom: "1px solid #444", display: "flex", justifyContent: "space-between", alignItems: "center" });
     header.appendChild(makeElement("h2", { margin: "0", fontSize: "18px", color: "#fff" }, lora.title || lora.name));
     const closeBtn = makeElement("button", { background: "none", border: "none", color: "#f66", fontSize: "20px", cursor: "pointer" }, "✕");
-    closeBtn.onclick = () => overlay.remove();
+    closeBtn.onclick = closeInfo;
     header.appendChild(closeBtn);
     panel.appendChild(header);
 
@@ -251,9 +386,7 @@ function openInfoModal(lora, node, onSaveCb) {
 
     const previewDiv = makeElement("div", { width: "240px", height: "320px", background: "#111", borderRadius: "6px", overflow: "hidden", flexShrink: 0 });
     if (lora.preview_url) {
-        const img = makeElement("img", { width: "100%", height: "100%", objectFit: "cover" });
-        img.src = lora.preview_url;
-        previewDiv.appendChild(img);
+        previewDiv.appendChild(previewMedia(lora, { width: "100%", height: "100%", objectFit: "cover" }));
     } else {
         previewDiv.appendChild(makeElement("div", { width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center", color: "#555" }, "No Image"));
     }
@@ -413,7 +546,7 @@ function openInfoModal(lora, node, onSaveCb) {
             
             lora.tags = payload.activation_text || lora.tags;
             
-            overlay.remove();
+            closeInfo();
             if (onSaveCb) onSaveCb();
         } catch (e) {
             alert("Save error: " + e.message);
@@ -422,7 +555,7 @@ function openInfoModal(lora, node, onSaveCb) {
     };
 
     const cancelBtn = makeElement("button", { padding: "8px 20px", background: "#444", color: "white", border: "none", borderRadius: "4px", cursor: "pointer" }, "Cancel");
-    cancelBtn.onclick = () => overlay.remove();
+    cancelBtn.onclick = closeInfo;
 
     footer.append(cancelBtn, saveBtn);
     panel.appendChild(footer);
@@ -432,7 +565,9 @@ function openInfoModal(lora, node, onSaveCb) {
 }
 
 function openManager(node) {
-    document.getElementById("spl-manager-panel")?.remove();
+    const previousPanel = document.getElementById("spl-manager-panel");
+    if (previousPanel?._spl_close) previousPanel._spl_close();
+    else previousPanel?.remove();
 
     const promptWidget = node.widgets?.find((w) => w.name === "prompt");
     if (!promptWidget) return;
@@ -501,6 +636,8 @@ function openManager(node) {
 
     const grid = makeElement("div", { padding: "15px", display: "grid", overflowY: "auto", alignContent: "start", flex: "1", alignItems: "start", gridAutoRows: "max-content" });
     rightPanel.appendChild(grid);
+    let preloader = null, closed = false;
+    const dragController = new AbortController();
 
     body.append(sidebar, rightPanel);
     panel.appendChild(body);
@@ -516,8 +653,8 @@ function openManager(node) {
         if (!isDragging) return;
         panel.style.left = `${startLeft + e.clientX - startX}px`;
         panel.style.top = `${startTop + e.clientY - startY}px`;
-    });
-    window.addEventListener("mouseup", () => { if (isDragging) { isDragging = false; header.style.cursor = "grab"; document.body.style.userSelect = ""; } });
+    }, { signal: dragController.signal });
+    window.addEventListener("mouseup", () => { if (isDragging) { isDragging = false; header.style.cursor = "grab"; document.body.style.userSelect = ""; } }, { signal: dragController.signal });
 
     let loras = []; let loading = false;
 
@@ -601,7 +738,10 @@ function openManager(node) {
     }
 
     function render() {
+        if (closed) return;
+        preloader?.dispose();
         grid.replaceChildren();
+        preloader = videoPreloader(grid);
         const query = search.value.trim().toLowerCase();
         const isEverywhere = everywhereCb.checked;
         
@@ -721,12 +861,16 @@ function openManager(node) {
             });
 
             if (lora.preview_url) {
-                const image = makeElement("img", { 
+                if (lora.preview_type === "video") {
+                    imgWrapper.appendChild(makeElement("div", { width: "100%", height: "100%", display: "grid", placeItems: "center", color: "#737982", fontSize: "12px" }, "▶ Video preview"));
+                }
+                imgWrapper.appendChild(previewMedia(lora, {
                     width: "100%", height: "100%", objectFit: "cover",
                     position: "absolute", top: "0", left: "0"
-                });
-                image.src = lora.preview_url; image.loading = "lazy"; image.onerror = () => image.remove();
-                imgWrapper.appendChild(image);
+                }, card, preloader));
+                if (lora.preview_type === "video") {
+                    imgWrapper.appendChild(makeElement("span", { position: "absolute", bottom: "6px", right: "6px", color: "#eee", background: "#000a", padding: "3px 6px", borderRadius: "4px", pointerEvents: "none", fontSize: "11px" }, "▶ VIDEO"));
+                }
             } else {
                 imgWrapper.appendChild(makeElement("div", { width: "100%", height: "100%", display: "grid", placeItems: "center", color: "#737982", fontSize: "12px" }, "No preview"));
             }
@@ -802,7 +946,8 @@ function openManager(node) {
     async function loadLoras() {
         if (loading) return; loading = true; status.style.color = "#aaa"; status.textContent = "Loading...";
         try {
-            loras = await fetchLoras(); 
+            loras = await fetchLoras();
+            if (closed) return;
             node._spl_loras = loras;
             renderSidebar(); 
             render();
@@ -813,7 +958,21 @@ function openManager(node) {
 
     node._spl_refresh_manager = () => { render(); };
 
-    close.onclick = () => { panel.remove(); node._spl_refresh_manager = null; };
+    const closeManager = () => {
+        if (closed) return;
+        closed = true;
+        dragController.abort();
+        if (isDragging) document.body.style.userSelect = "";
+        preloader?.dispose();
+        releaseVideos(panel);
+        closeInfoModal(node);
+        panel.remove();
+        node._spl_refresh_manager = null;
+        if (node._spl_close_manager === closeManager) node._spl_close_manager = null;
+    };
+    panel._spl_close = closeManager;
+    node._spl_close_manager = closeManager;
+    close.onclick = closeManager;
     search.addEventListener("input", render);
     everywhereCb.addEventListener("change", render);
     refreshBtn.addEventListener("click", loadLoras);
@@ -822,10 +981,298 @@ function openManager(node) {
     loadLoras();
 }
 
+
+// Inline translation controls use a fixed-height non-serialized DOM widget.
+const SPL_LANGS = [["auto","Auto Detect"],["en","English"],["ru","Russian"],["zh-CN","Chinese"],["ja","Japanese"],["ko","Korean"],["de","German"],["fr","French"],["es","Spanish"],["it","Italian"],["pt","Portuguese"],["et","Estonian"],["uk","Ukrainian"]];
+const splTranslationStates = new WeakMap();
+function translationState(node) {
+    if (!splTranslationStates.has(node)) {
+        let saved = {};
+        try { saved = JSON.parse(localStorage.getItem("spl_translation_settings") || "{}"); } catch {}
+        const valid = SPL_LANGS.map(x => x[0]);
+        splTranslationStates.set(node, {
+            source: valid.includes(saved.source) ? saved.source : "auto",
+            yandexAlternate: valid.includes(saved.yandexAlternate) && saved.yandexAlternate !== "auto" ? saved.yandexAlternate : valid.includes(saved.source) && saved.source !== "auto" && saved.source !== saved.target ? saved.source : saved.target === "ru" ? "en" : "ru",
+            target: valid.includes(saved.target) && saved.target !== "auto" ? saved.target : "en",
+            provider: saved.provider === "yandex" ? "yandex" : ["nllb","qwen","plamo"].includes(saved.provider) ? "plamo" : "google",
+            device: saved.device === "cuda" ? "cuda" : "cpu",
+            auto: false, timer: null, request: null, applying: false, status: null, controller: null, input: null
+        });
+    }
+    return splTranslationStates.get(node);
+}
+function translationSettings(state) {
+    try { localStorage.setItem("spl_translation_settings", JSON.stringify({source:state.source,yandexAlternate:state.yandexAlternate,target:state.target,provider:state.provider,device:state.device})); } catch {}
+}
+function canSwapTranslationLanguages(state) {
+    return state.provider === "yandex" ? state.yandexAlternate !== state.target : state.source !== "auto";
+}
+function swapTranslationLanguages(state) {
+    if (!canSwapTranslationLanguages(state)) return false;
+    if (state.provider === "yandex") {
+        [state.yandexAlternate,state.target]=[state.target,state.yandexAlternate];
+    } else {
+        [state.source,state.target]=[state.target,state.source];
+    }
+    return true;
+}
+function translationStatus(state, message, error=false) {
+    if (state.status) {
+        state.status.title = message;
+        state.status.textContent = message === "Translating…" ? "…" : error ? "!" : "Translate";
+        state.status.style.color = error ? "#f99" : "";
+        state.status.setAttribute("aria-label", message);
+    }
+}
+function protectedTriggers(node, text) {
+    const chosen = parseSelectedFromPrompt(text).map(x => normalizeName(x.rawName));
+    const words = new Set();
+    for (const lora of node._spl_loras || []) {
+        if (!chosen.includes(normalizeName(lora.name))) continue;
+        for (const w of String(lora.tags || "").split(",")) if (w.trim() && w.trim().length <= 256) words.add(w.trim());
+    }
+    return [...words].slice(0,256);
+}
+async function translateNodePrompt(node) {
+    const state = translationState(node);
+    const widget = node.widgets?.find(w=>w.name==="prompt");
+    if (!widget) return;
+    clearTimeout(state.timer);
+    state.request?.abort();
+    const text = String(widget.inputEl?.value ?? widget.value ?? "");
+    if (!text.trim()) {translationStatus(state,"Translate");return;}
+    const controller = new AbortController();
+    state.request = controller;
+    translationStatus(state,"Translating…");
+    try {
+        const response = await api.fetchApi("/promptlora/translate", {
+            method:"POST", headers:{"Content-Type":"application/json"}, signal:controller.signal,
+            body:JSON.stringify({text,source:state.provider==="yandex"?"auto":state.source,target:state.target,protected_words:protectedTriggers(node,text),provider:state.provider,device:state.device})
+        });
+        const data = await response.json();
+        if (!response.ok || typeof data.text !== "string") throw new Error(data.error || "Translation failed");
+        if (state.request !== controller || String(widget.inputEl?.value ?? widget.value ?? "") !== text) return;
+        if (data.text !== text) {
+            state.applying = true;
+            const graph = node.graph || app.graph;
+            graph?.beforeChange?.();
+            try {
+                updatePromptWidget(widget,data.text,data.text.length);
+                node.setDirtyCanvas?.(true,true);
+                graph?.setDirtyCanvas?.(true,true);
+                node._spl_refresh_manager?.();
+                syncNodeSize(node);
+            } finally { state.applying=false; graph?.afterChange?.(node); }
+        }
+        translationStatus(state,"Done");
+    } catch (e) {
+        if (e.name !== "AbortError") {
+            translationStatus(state,e.message,true);
+            app.extensionManager?.toast?.add?.({severity:"warn",summary:"PromptLora translation",detail:e.message,life:5000});
+        }
+    } finally {
+        if(state.request===controller){
+            state.request=null;
+            if(state.status?.textContent==="…")translationStatus(state,"Translate");
+        }
+    }
+}
+function stopTranslation(node) {
+    const state = splTranslationStates.get(node);
+    if (!state) return;
+    clearTimeout(state.timer); state.request?.abort(); state.controller?.abort();
+    state.syncPanel = null; state.status = null; state.closeSettings?.();
+}
+function attachTranslationInput(node, widget) {
+    const state = translationState(node), input = widget.inputEl;
+    if (!input || state.input === input) return;
+    state.controller?.abort();
+    state.controller = new AbortController(); state.input = input;
+    const signal=state.controller.signal;
+    input.addEventListener("input",e=>{
+        if(state.applying)return;
+        state.request?.abort(); clearTimeout(state.timer);
+        if(state.auto && !e.isComposing) state.timer=setTimeout(()=>translateNodePrompt(node),state.provider==="plamo"?1500:900);
+    },{signal});
+    input.addEventListener("compositionend",()=>{
+        if(state.auto){clearTimeout(state.timer);state.timer=setTimeout(()=>translateNodePrompt(node),state.provider==="plamo"?1500:900);}
+    },{signal});
+    input.addEventListener("keydown",e=>{
+        if(!e.altKey||e.ctrlKey||e.metaKey||e.repeat)return;
+        if(e.code==="KeyQ"){e.preventDefault();e.stopPropagation();translateNodePrompt(node);}
+        if(e.code==="KeyW"&&canSwapTranslationLanguages(state)){
+            e.preventDefault();e.stopPropagation();state.request?.abort();clearTimeout(state.timer);swapTranslationLanguages(state);
+            translationSettings(state);state.syncPanel?.();translationStatus(state,"Translate");
+        }
+    },{signal});
+}
+function openPlamoSettings(node, state) {
+    state.closeSettings?.();
+    const overlay=makeElement("div",{position:"fixed",inset:"0",background:"#0008",zIndex:"100020",display:"grid",placeItems:"center"});
+    const panel=makeElement("div",{width:"min(540px,90vw)",maxHeight:"90vh",overflow:"auto",background:"#282828",color:"#eee",padding:"16px",border:"1px solid #555",borderRadius:"8px",font:"13px Arial,sans-serif"});
+    const row=()=>makeElement("div",{display:"flex",alignItems:"center",gap:"8px",flexWrap:"wrap",margin:"8px 0"});
+    const button=(label)=>makeElement("button",{background:"#444",color:"#eee",border:"1px solid #666",padding:"6px 10px",borderRadius:"4px",cursor:"pointer"},label);
+    const select=(options,value)=>{const s=makeElement("select",{background:"#222",color:"#eee",border:"1px solid #666",padding:"6px",borderRadius:"4px"});for(const [v,label] of options){const o=makeElement("option",{},label);o.value=v;s.append(o);}s.value=value;return s;};
+    const head=row(),closeBtn=button("✕");head.append(makeElement("strong",{flex:"1",fontSize:"16px"},"Translation settings"),closeBtn);panel.append(head);
+    const provider=select([["google","Google (online)"],["yandex","Yandex (online, experimental)"],["plamo","PLaMo 3 Translate 0.8B (local)"]],state.provider);
+    const controls=row();controls.append(makeElement("span",{},"Provider"),provider);panel.append(controls);
+    const yandexHint=makeElement("div",{fontSize:"12px",color:"#bbb",lineHeight:"1.5"},"Yandex web endpoint is unofficial and needs no API key. Source language is detected automatically. The left language (Alt) is a second target for quick direction switching, not the source language. Prompt text is sent to Yandex; limits or availability may change.");panel.append(yandexHint);
+    const box=makeElement("div",{});panel.append(box);
+    const device=select([["cpu","CPU"],["cuda","GPU (Vulkan)"]],state.device);
+    const devrow=row();devrow.append(makeElement("span",{},"Device"),device);box.append(devrow);
+    box.append(makeElement("div",{color:"#bbb",fontSize:"12px",lineHeight:"1.5"},"PLaMo Q4_K_M (~573 MB). Native translation mode. No CUDA Toolkit or extra Python packages. The private runtime stops after each batch to release memory. Model use is subject to the PLaMo Community License."));
+    const link=makeElement("a",{color:"#9bc7ed",display:"inline-block",marginTop:"8px"},"Model and license");link.href="https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF";link.target="_blank";link.rel="noopener noreferrer";box.append(link);
+    const progress=makeElement("progress",{width:"100%",height:"12px",marginTop:"12px"});progress.max=100;progress.value=0;
+    const status=makeElement("div",{whiteSpace:"pre-wrap",overflowWrap:"anywhere",margin:"8px 0",fontSize:"12px"},"Reading status…");
+    const install=button("Install PLaMo"),refresh=button("Refresh"),actions=row();actions.append(install,refresh);box.append(progress,status,actions);
+    let closed=false,busy=false,timer=null,last=null;
+    const close=()=>{closed=true;clearTimeout(timer);overlay.remove();if(state.closeSettings===close)state.closeSettings=null;};
+    state.closeSettings=close;closeBtn.onclick=close;overlay.onclick=e=>{if(e.target===overlay)close();};
+    overlay.addEventListener("keydown",e=>{e.stopPropagation();if(e.key==="Escape")close();});
+    function render(data){
+        if(closed)return;last=data;
+        const runtimeReady=state.device==="cuda"?data.gpu_ready:data.cpu_ready;
+        const ready=data.model_ready&&runtimeReady;
+        progress.value=data.installing?(data.total?Math.min(100,data.bytes/data.total*100):0):ready?100:0;
+        status.textContent=(data.error?"Error: "+data.error+"\n":"")+
+            "Model: "+(data.model_ready?"Ready":"Not downloaded")+
+            "\nRuntime: "+(runtimeReady?"Ready":"Not installed")+
+            (data.installing?"\n"+data.stage+(data.total?" — "+(data.bytes/1e6).toFixed(1)+" / "+(data.total/1e6).toFixed(1)+" MB":""):"")+
+            "\n"+data.path;
+        install.disabled=!!data.installing||!!data.busy||ready||!data.auto_install;
+        install.textContent=ready?"Installed":data.installing?"Installing…":"Install PLaMo + "+(state.device==="cuda"?"Vulkan":"CPU")+" runtime";
+    }
+    function save(){
+        state.request?.abort();clearTimeout(state.timer);state.provider=provider.value;state.device=device.value;
+        translationSettings(state);state.syncPanel?.();translationStatus(state,"Translate");
+        box.style.display=state.provider==="plamo"?"block":"none";
+        yandexHint.style.display=state.provider==="yandex"?"block":"none";
+        if(last)render(last);
+    }
+    async function update(action="status"){
+        if(closed||busy)return;busy=true;clearTimeout(timer);
+        try{
+            const options={method:action==="status"?"GET":"POST",cache:"no-store"};
+            if(action==="install"){options.headers={"Content-Type":"application/json"};options.body=JSON.stringify({device:state.device});}
+            const response=await api.fetchApi("/promptlora/plamo/"+action,options);
+            const data=await response.json();if(!response.ok)throw new Error(data.error||"PLaMo request failed");
+            render(data);if(data.installing&&!closed)timer=setTimeout(()=>update(),1000);
+        }catch(e){if(!closed)status.textContent=e.message;}
+        finally{busy=false;}
+    }
+    provider.onchange=()=>{save();if(state.provider==="plamo")update();};device.onchange=()=>{save();update();};
+    install.onclick=()=>update("install");refresh.onclick=()=>update();
+    overlay.append(panel);document.body.append(overlay);save();if(state.provider==="plamo")update();
+}
+
+function addTranslationToolbar(node, promptWidget) {
+    if (!promptWidget || typeof node.addDOMWidget !== "function") return;
+    const state = translationState(node);
+    const root = makeElement("div", {
+        display:"flex", flexWrap:"wrap", alignItems:"center", alignContent:"center", gap:"3px 6px",
+        width:"100%", height:"100%", boxSizing:"border-box", padding:"0 2px",
+        font:"11px Arial,sans-serif", color:"var(--input-text,#ddd)", overflow:"hidden"
+    });
+    root.className = "spl-translation-toolbar";
+    root.title = "Optional Google, Yandex or PLaMo translation. Google and Yandex send prompt text online; PLaMo runs locally. Alt+Q: translate; Alt+W: swap.";
+    const group = () => makeElement("div",{display:"flex",alignItems:"center",gap:"4px",height:"24px",minWidth:"0"});
+    const tools = group(), langs = group();
+    const btn = (label,title,wide=false) => {
+        const b=makeElement("button",{height:"23px",minWidth:wide?"58px":"23px",padding:wide?"0 6px":"0 3px",
+            boxSizing:"border-box",background:"var(--comfy-input-bg,#30343c)",color:"var(--input-text,#ddd)",
+            border:"1px solid var(--border-color,#555)",borderRadius:"5px",font:"inherit",cursor:"pointer",
+            flexShrink:"0",whiteSpace:"nowrap"},label);
+        b.type="button";b.title=title;b.setAttribute("aria-label",title);return b;
+    };
+    const auto=makeElement("input",{margin:"0",width:"13px",height:"13px"});auto.type="checkbox";
+    const autoLabel=makeElement("label",{display:"flex",alignItems:"center",gap:"3px",cursor:"pointer",whiteSpace:"nowrap"});
+    autoLabel.title="Auto Translate after 900 ms of inactivity";autoLabel.append(auto,document.createTextNode("Auto"));
+    const copy=btn("⧉","Copy prompt"),paste=btn("↓","Paste from clipboard (insert at cursor)"),replace=btn("↑↓","Replace prompt from clipboard"),clear=btn("×","Clear prompt");
+    function currentText(){return String(promptWidget.inputEl?.value ?? promptWidget.value ?? "");}
+    function setText(text,pos=text.length){
+        state.request?.abort();clearTimeout(state.timer);
+        const graph=node.graph||app.graph;
+        graph?.beforeChange?.();
+        try{
+            updatePromptWidget(promptWidget,text,pos);
+            node.setDirtyCanvas?.(true,true);graph?.setDirtyCanvas?.(true,true);node._spl_refresh_manager?.();syncNodeSize(node);
+        }finally{graph?.afterChange?.(node);}
+    }
+    function clipboardError(error){
+        app.extensionManager?.toast?.add?.({severity:"warn",summary:"PromptLora clipboard",detail:String(error.message||error),life:5000});
+    }
+    copy.onclick=async()=>{try{await navigator.clipboard.writeText(currentText());}catch(e){clipboardError(e);}};
+    paste.onclick=async()=>{try{
+        const value=await navigator.clipboard.readText();
+        const text=currentText(),pos=Math.max(0,Math.min(text.length,promptWidget._lastCursor??text.length));
+        setText(text.slice(0,pos)+value+text.slice(pos),pos+value.length);
+    }catch(e){clipboardError(e);}};
+    replace.onclick=async()=>{try{const value=await navigator.clipboard.readText();setText(value,value.length);}catch(e){clipboardError(e);}};
+    clear.onclick=()=>setText("",0);
+    const config=btn("⚙","Translation provider and local model settings");config.onclick=()=>openPlamoSettings(node,state);
+    tools.append(autoLabel,copy,paste,replace,clear,config);
+    function select(isSource){
+        const s=makeElement("select",{height:"23px",width:"78px",minWidth:"50px",maxWidth:"100%",boxSizing:"border-box",
+            background:"var(--comfy-input-bg,#262b33)",color:"var(--input-text,#ddd)",padding:"0 2px",
+            border:"1px solid var(--border-color,#555)",borderRadius:"5px",font:"inherit",cursor:"pointer"});
+        s.title=isSource?"From language":"To language";
+        s.setAttribute("aria-label",s.title);
+        for(const [code,label] of SPL_LANGS){if(!isSource&&code==="auto")continue;const o=makeElement("option",{},label);o.value=code;s.append(o);}
+        return s;
+    }
+    const from=select(true),to=select(false),swap=btn("↔","Swap languages (Alt+W)"),go=btn("Translate","Translate prompt (Alt+Q)",true);
+    go.style.background="#b65c24";go.style.color="#fff";
+    const fromLabel=makeElement("span",{whiteSpace:"nowrap"},"From");
+    const sync=()=>{
+        const ya=state.provider==="yandex";
+        const autoOption=Array.from(from.options).find(o=>o.value==="auto");
+        if(autoOption){autoOption.hidden=ya;autoOption.disabled=ya;}
+        fromLabel.textContent=ya?"Alt":"From";
+        fromLabel.title=ya?"Alternate target language for quick switching":"Source language";
+        from.value=ya?state.yandexAlternate:state.source;
+        from.disabled=false;
+        from.title=ya?"Alternate target language. Yandex detects the source automatically.":"From language";
+        from.setAttribute("aria-label",from.title);
+        to.value=state.target;auto.checked=state.auto;
+        swap.disabled=!canSwapTranslationLanguages(state);
+        swap.style.opacity=swap.disabled?".45":"1";
+        config.style.color=state.provider==="plamo"?"#87d8a2":ya?"#ff8b76":"";
+        config.title=state.provider==="plamo"?"PLaMo local settings":ya?"Yandex online settings":"Google online settings";
+    };
+    state.syncPanel=sync;state.status=go;sync();
+    from.onchange=()=>{state.request?.abort();clearTimeout(state.timer);if(state.provider==="yandex"){if(from.value!=="auto")state.yandexAlternate=from.value;}else{state.source=from.value;}translationSettings(state);sync();translationStatus(state,"Translate");};
+    to.onchange=()=>{state.request?.abort();clearTimeout(state.timer);state.target=to.value;translationSettings(state);sync();translationStatus(state,"Translate");};
+    swap.onclick=()=>{if(!canSwapTranslationLanguages(state))return;state.request?.abort();clearTimeout(state.timer);swapTranslationLanguages(state);translationSettings(state);sync();translationStatus(state,"Translate");};
+    auto.onchange=()=>{state.auto=auto.checked;clearTimeout(state.timer);if(!state.auto)state.request?.abort();};
+    go.onclick=()=>translateNodePrompt(node);
+    langs.append(fromLabel,from,swap,makeElement("span",{whiteSpace:"nowrap"},"To"),to,go);
+    langs.style.flex="0 1 auto";
+    root.append(tools,langs);
+    // Keep graph shortcuts from triggering while interacting with the DOM row.
+    for(const ev of ["pointerdown","mousedown","click","keydown","keyup","wheel"]) root.addEventListener(ev,e=>e.stopPropagation());
+    const height=()=> (node.size?.[0]||350) >= 550 ? 28 : 54;
+    const widget=node.addDOMWidget("spl_translation_toolbar","custom",root,{
+        serialize:false,hideOnZoom:true,margin:4,
+        getValue:()=>"",setValue:()=>{},
+        getHeight:height,getMinHeight:height,getMaxHeight:height
+    });
+    if(!widget)return;
+    widget.computeSize=(width)=>[width,height()];
+    const oldIndex=node.widgets.indexOf(widget),promptIndex=node.widgets.indexOf(promptWidget);
+    if(oldIndex>=0&&promptIndex>=0){node.widgets.splice(oldIndex,1);node.widgets.splice(node.widgets.indexOf(promptWidget),0,widget);}
+}
+
 app.registerExtension({
     name: "PromptLora",
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
+
+        const originalRemoved = nodeType.prototype.onRemoved;
+        nodeType.prototype.onRemoved = function () {
+            this._spl_close_manager?.();
+            stopTranslation(this);
+            return originalRemoved?.apply(this, arguments);
+        };
 
         const originalCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
@@ -842,6 +1289,7 @@ app.registerExtension({
                     if (promptWidget.inputEl) promptWidget._lastCursor = promptWidget.inputEl.selectionStart;
                 };
                 const attachEvents = () => {
+                    attachTranslationInput(this, promptWidget);
                     if (promptWidget.inputEl && !promptWidget.inputEl._spl_attached) {
                         promptWidget.inputEl.addEventListener("mouseup", trackCursor);
                         promptWidget.inputEl.addEventListener("keyup", trackCursor);
@@ -861,6 +1309,7 @@ app.registerExtension({
             }
 
             this.addWidget("button", "Open LoRA Manager", null, () => openManager(this));
+            addTranslationToolbar(this, promptWidget);
             
             const btnIndex = this.widgets.findIndex(w => w.type === "button");
             

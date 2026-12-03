@@ -4,13 +4,15 @@ import os
 import re
 import struct
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urlencode
 
 import folder_paths
 import comfy.sd
 import comfy.utils
 from aiohttp import web
 from server import PromptServer
+
+from . import prompt_translation  # register optional translation endpoint
 
 EXTENSION_DIR = Path(__file__).resolve().parent
 LOGGER = logging.getLogger("PromptLora")
@@ -114,14 +116,39 @@ def _extract_category(filename):
     parent = os.path.dirname(filename)
     return parent.replace("\\", "/") if parent else ""
 
-def _find_preview_url(filename, full_path):
+# Match local image and video previews without loading the LoRA itself.
+_IMAGE_PREVIEWS = (".png", ".jpg", ".jpeg", ".webp", ".gif",
+                   ".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp", ".preview.gif")
+_VIDEO_PREVIEWS = (".preview.mp4", ".preview.webm", ".mp4", ".webm")
+_VIDEO_TYPES = {".mp4": "video/mp4", ".webm": "video/webm"}
+
+
+def _find_preview(full_path, suffixes=_VIDEO_PREVIEWS + _IMAGE_PREVIEWS):
     stem = Path(full_path).with_suffix("")
-    extensions = (".png", ".jpg", ".jpeg", ".webp", ".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp")
-    for extension in extensions:
+    for extension in suffixes:
         candidate = Path(str(stem) + extension)
         if candidate.is_file():
-            return "/promptlora/preview?name=" + quote(filename, safe="")
-    return ""
+            return candidate
+    return None
+
+
+def _preview_fields(filename, full_path):
+    asset = _find_preview(full_path)
+    sig = _promptlora_stat_signature(asset) if asset else None
+    if not sig:
+        return {"preview_url": "", "preview_type": "", "poster_url": ""}
+    is_video = asset.suffix.lower() in _VIDEO_TYPES
+    query = urlencode({"name": filename, "v": sig[0]})
+    poster = _find_preview(full_path, _IMAGE_PREVIEWS) if is_video else None
+    poster_sig = _promptlora_stat_signature(poster) if poster else None
+    poster_query = urlencode({"name": filename, "media": "image",
+                              "v": poster_sig[0] if poster_sig else 0})
+    return {
+        "preview_url": "/promptlora/preview?" + query,
+        "preview_type": "video" if is_video else "image",
+        "poster_url": "/promptlora/preview?" + poster_query if poster_sig else "",
+    }
+
 
 # _PROMPTLORA_METADATA_CACHE_V1
 import asyncio
@@ -175,7 +202,7 @@ def _promptlora_build_list():
             results.append({
                 "name": filename, "title": Path(filename).stem,
                 "category": _extract_category(filename), "tags": tags,
-                "preview_url": _find_preview_url(filename, full_path),
+                **_preview_fields(filename, full_path),
                 "mtime": model_signature[0] / 1_000_000_000,
                 "file_size": round(model_signature[2] / (1024 * 1024), 2),
                 "raw_meta": metadata,
@@ -225,18 +252,32 @@ async def smart_prompt_lora_save_metadata(request):
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
+def _resolve_preview(filename, media):
+    if not filename or filename not in folder_paths.get_filename_list("loras"):
+        return None
+    full_path = folder_paths.get_full_path("loras", filename)
+    if not full_path or not os.path.isfile(full_path):
+        return None
+    return _find_preview(full_path, _IMAGE_PREVIEWS if media == "image"
+                         else _VIDEO_PREVIEWS + _IMAGE_PREVIEWS)
+
+
 @PromptServer.instance.routes.get("/promptlora/preview")
 async def smart_prompt_lora_preview(request):
     filename = request.query.get("name", "")
-    full_path = folder_paths.get_full_path("loras", filename)
-    if not full_path or not os.path.isfile(full_path): raise web.HTTPNotFound()
-    
-    stem = Path(full_path).with_suffix("")
-    extensions = (".png", ".jpg", ".jpeg", ".webp", ".preview.png", ".preview.jpg", ".preview.jpeg", ".preview.webp")
-    for extension in extensions:
-        candidate = Path(str(stem) + extension)
-        if candidate.is_file(): return web.FileResponse(candidate)
-    raise web.HTTPNotFound()
+    media = request.query.get("media", "")
+    if media not in ("", "image"):
+        raise web.HTTPBadRequest(text="Invalid media type")
+    asset = await asyncio.to_thread(_resolve_preview, filename, media)
+    if not asset:
+        raise web.HTTPNotFound()
+    content_type = _VIDEO_TYPES.get(asset.suffix.lower())
+    headers = {"Content-Type": content_type} if content_type else {}
+    sig = await asyncio.to_thread(_promptlora_stat_signature, asset)
+    if sig and request.query.get("v") == str(sig[0]):
+        headers["Cache-Control"] = "private, max-age=86400, immutable"
+    return web.FileResponse(asset, headers=headers)
+
 
 class PromptLoraNode:
     @classmethod

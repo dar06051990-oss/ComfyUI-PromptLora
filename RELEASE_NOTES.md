@@ -1,3 +1,13 @@
+## What's new in v1.0.12
+
+- Removed artificial translation boundary markers that could be altered by Yandex and cause translation errors.
+- Translate ordinary prompt text in context; keep protected LoRA tags, explicit weight syntax and known triggers local.
+- Added a persistent **Translate LoRA trigger words** checkbox (off by default) for Google, Yandex and PLaMo.
+- Ignore cancelled translation responses.
+- Online providers translate unprotected spans separately; PLaMo retains its native batch processing.
+
+Restart ComfyUI and refresh the browser after updating. Enabling trigger translation can change LoRA activation. Online endpoints remain unofficial.
+
 ## What's new in v1.0.11
 
 - Integrated translation toolbar: Google, Yandex and local PLaMo 3 Translate 0.8B.

@@ -996,13 +996,14 @@ function translationState(node) {
             target: valid.includes(saved.target) && saved.target !== "auto" ? saved.target : "en",
             provider: saved.provider === "yandex" ? "yandex" : ["nllb","qwen","plamo"].includes(saved.provider) ? "plamo" : "google",
             device: saved.device === "cuda" ? "cuda" : "cpu",
+            translateTriggers: saved.translateTriggers === true,
             auto: false, timer: null, request: null, applying: false, status: null, controller: null, input: null
         });
     }
     return splTranslationStates.get(node);
 }
 function translationSettings(state) {
-    try { localStorage.setItem("spl_translation_settings", JSON.stringify({source:state.source,yandexAlternate:state.yandexAlternate,target:state.target,provider:state.provider,device:state.device})); } catch {}
+    try { localStorage.setItem("spl_translation_settings", JSON.stringify({source:state.source,yandexAlternate:state.yandexAlternate,target:state.target,provider:state.provider,device:state.device,translateTriggers:state.translateTriggers})); } catch {}
 }
 function canSwapTranslationLanguages(state) {
     return state.provider === "yandex" ? state.yandexAlternate !== state.target : state.source !== "auto";
@@ -1047,11 +1048,11 @@ async function translateNodePrompt(node) {
     try {
         const response = await api.fetchApi("/promptlora/translate", {
             method:"POST", headers:{"Content-Type":"application/json"}, signal:controller.signal,
-            body:JSON.stringify({text,source:state.provider==="yandex"?"auto":state.source,target:state.target,protected_words:protectedTriggers(node,text),provider:state.provider,device:state.device})
+            body:JSON.stringify({text,source:state.provider==="yandex"?"auto":state.source,target:state.target,protected_words:state.translateTriggers?[]:protectedTriggers(node,text),translate_triggers:state.translateTriggers,provider:state.provider,device:state.device})
         });
         const data = await response.json();
         if (!response.ok || typeof data.text !== "string") throw new Error(data.error || "Translation failed");
-        if (state.request !== controller || String(widget.inputEl?.value ?? widget.value ?? "") !== text) return;
+        if (controller.signal.aborted || state.request !== controller || String(widget.inputEl?.value ?? widget.value ?? "") !== text) return;
         if (data.text !== text) {
             state.applying = true;
             const graph = node.graph || app.graph;
@@ -1116,6 +1117,14 @@ function openPlamoSettings(node, state) {
     const head=row(),closeBtn=button("✕");head.append(makeElement("strong",{flex:"1",fontSize:"16px"},"Translation settings"),closeBtn);panel.append(head);
     const provider=select([["google","Google (online)"],["yandex","Yandex (online, experimental)"],["plamo","PLaMo 3 Translate 0.8B (local)"]],state.provider);
     const controls=row();controls.append(makeElement("span",{},"Provider"),provider);panel.append(controls);
+    const triggerRow=row();
+    const translateTriggers=makeElement("input",{margin:"0",width:"15px",height:"15px"});
+    translateTriggers.type="checkbox";
+    translateTriggers.checked=state.translateTriggers;
+    const triggerLabel=makeElement("label",{display:"flex",alignItems:"center",gap:"8px",cursor:"pointer"});
+    triggerLabel.append(translateTriggers,document.createTextNode("Translate LoRA trigger words"));
+    triggerRow.append(triggerLabel);panel.append(triggerRow);
+    panel.append(makeElement("div",{fontSize:"12px",color:"#bbb",lineHeight:"1.5"},"Off: known triggers stay unchanged. On: triggers are translated in the prompt itself and may stop activating the LoRA. LoRA file tags and explicit weight syntax stay protected."));
     const yandexHint=makeElement("div",{fontSize:"12px",color:"#bbb",lineHeight:"1.5"},"Yandex web endpoint is unofficial and needs no API key. Source language is detected automatically. The left language (Alt) is a second target for quick direction switching, not the source language. Prompt text is sent to Yandex; limits or availability may change.");panel.append(yandexHint);
     const box=makeElement("div",{});panel.append(box);
     const device=select([["cpu","CPU"],["cuda","GPU (Vulkan)"]],state.device);
@@ -1143,7 +1152,7 @@ function openPlamoSettings(node, state) {
         install.textContent=ready?"Installed":data.installing?"Installing…":"Install PLaMo + "+(state.device==="cuda"?"Vulkan":"CPU")+" runtime";
     }
     function save(){
-        state.request?.abort();clearTimeout(state.timer);state.provider=provider.value;state.device=device.value;
+        state.request?.abort();clearTimeout(state.timer);state.provider=provider.value;state.device=device.value;state.translateTriggers=translateTriggers.checked;
         translationSettings(state);state.syncPanel?.();translationStatus(state,"Translate");
         box.style.display=state.provider==="plamo"?"block":"none";
         yandexHint.style.display=state.provider==="yandex"?"block":"none";
@@ -1160,7 +1169,7 @@ function openPlamoSettings(node, state) {
         }catch(e){if(!closed)status.textContent=e.message;}
         finally{busy=false;}
     }
-    provider.onchange=()=>{save();if(state.provider==="plamo")update();};device.onchange=()=>{save();update();};
+    provider.onchange=()=>{save();if(state.provider==="plamo")update();};device.onchange=()=>{save();update();};translateTriggers.onchange=save;
     install.onclick=()=>update("install");refresh.onclick=()=>update();
     overlay.append(panel);document.body.append(overlay);save();if(state.provider==="plamo")update();
 }

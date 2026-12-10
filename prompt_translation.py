@@ -12,10 +12,9 @@ from server import PromptServer
 from . import plamo_translation, yandex_translation
 
 LANGUAGES = {"auto", "en", "ru", "zh-CN", "ja", "ko", "de", "fr", "es", "it", "pt", "et", "uk"}
-# Preserve syntax rather than asking a translation provider to interpret it.
-# Weighted phrases retain their original syntax and numeric weight; their text
-# is translated separately. Tags and wildcard expressions stay byte-identical.
-PROTECTED = re.compile(r"<[^<>\r\n]+>|__[^_\r\n]+(?:_[^_\r\n]+)*__|\{[^{}\r\n]*\}|\\.|:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?=[)\]])|[()\[\],;\r\n]+|\b(?:BREAK|AND)\b")
+# Keep actual syntax local; normal punctuation is part of the translation.
+WEIGHT = re.compile(r":\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?=[)\]])")
+PROTECTED = re.compile(r"<[^<>\r\n]+>|__[^_\r\n]+(?:_[^_\r\n]+)*__|\{[^{}\r\n]*\}|\\.|:\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?=[)\]])|\b(?:BREAK|AND)\b")
 CACHE = OrderedDict()
 LOCK = threading.Lock()
 LIMIT = asyncio.Semaphore(2)
@@ -137,89 +136,63 @@ def _google(text, source, target):
 
 
 def translate_prompt(text, source, target, protected_words=(), provider=_google, batch_provider=None):
-    if source == target:
+    if source == target or not text.strip():
         return text
-    # Match exact known trigger words, longest first, with word boundaries.
+
+    # Plain prose (including commas and ordinary brackets) stays together.
+    # Only actual prompt syntax and explicitly selected triggers are kept local.
     terms = sorted({w.strip() for w in protected_words if isinstance(w, str) and w.strip()}, key=len, reverse=True)
-    pattern = PROTECTED
+    pattern = PROTECTED.pattern
+    if WEIGHT.search(text):
+        # Preserve delimiters as well as numbers when explicit weighting is used.
+        pattern += r"|[()\[\]]"
     if terms:
-        pattern = re.compile(PROTECTED.pattern + r"|(?<!\w)(?:" + "|".join(re.escape(w) for w in terms) + r")(?!\w)")
-    out = []
-    slots = []
-    pos = 0
+        pattern += r"|(?<!\w)(?:" + "|".join(re.escape(w) for w in terms) + r")(?!\w)"
+    pattern = re.compile(pattern)
+    matches = list(pattern.finditer(text))
+    out, slots = [], []
 
     def plain(s):
         if not s.strip() or not any(c.isalpha() for c in s):
             out.append(s)
             return
-        left = len(s) - len(s.lstrip())
-        right = len(s.rstrip())
+        if matches:
+            # Keep separators next to protected elements in their original place.
+            left = re.match(r"[\s,;]*", s).end()
+            right = len(s.rstrip(" \t\r\n,;"))
+        else:
+            left = len(s) - len(s.lstrip())
+            right = len(s.rstrip())
         body = s[left:right]
-        if len(body.encode('utf-16-le')) // 2 > 3500:
-            raise ValueError("Prompt segment exceeds 3500 characters")
+        if not body or not any(c.isalpha() for c in body):
+            out.append(s)
+            return
+        if len(body.encode("utf-16-le")) // 2 > 5000:
+            raise ValueError("Prompt segment exceeds 5000 UTF-16 code units")
         slots.append((len(out), s[:left], body, s[right:]))
         out.append(s)
 
-    for match in pattern.finditer(text):
+    pos = 0
+    for match in matches:
         plain(text[pos:match.start()])
         out.append(match.group())
         pos = match.end()
     plain(text[pos:])
 
-    # Translate whole batches of plain fragments with unique, nonlinguistic
-    # separator markers. Never send actual LoRA tags, weights or triggers.
-    # Fail closed if a provider drops/reorders a separator: the original prompt
-    # remains unchanged rather than silently associating words with wrong weights.
+    # Translate each unique unprotected span without artificial delimiters.
+    # PLaMo still uses one native batch so its runtime starts only once.
     pending = list(dict.fromkeys(slot[2] for slot in slots))
-    results = {}
+    if not pending:
+        return text
     if batch_provider is not None:
         translated = batch_provider(pending, source, target)
-        if len(translated) != len(pending) or any(not isinstance(s, str) or not s.strip() for s in translated):
-            raise RuntimeError("Incomplete local translation")
-        results.update(zip(pending, translated))
-        for index, left, body, right in slots:
-            out[index] = left + results[body] + right
-        return "".join(out)
-    import hashlib
-    marker = "ZXQ" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:8].upper()
-    batches = []
-    batch = []
-    size = 0
-    for body in pending:
-        extra = len(body.encode('utf-16-le')) // 2 + 32
-        if batch and size + extra > 3500:
-            batches.append(batch)
-            batch, size = [], 0
-        batch.append(body)
-        size += extra
-    if batch:
-        batches.append(batch)
-    for batch in batches:
-        if len(batch) == 1:
-            results[batch[0]] = provider(batch[0], source, target)
-            continue
-        # Newline-delimited boundaries usually survive both Google endpoints.
-        # Unique numbered markers allow validation even if newlines are changed.
-        separators = [f"{marker}{i:04d}QXZ" for i in range(len(batch)-1)]
-        chunks = [batch[0]]
-        for sep, body in zip(separators, batch[1:]):
-            chunks.extend((sep, body))
-        joined = "\n".join(chunks)
-        translated = provider(joined, source, target)
-        matches = list(re.finditer(re.escape(marker) + r"(\d{4})QXZ", translated, flags=re.I))
-        if [int(m.group(1)) for m in matches] != list(range(len(batch)-1)):
-            raise RuntimeError("Translator changed protected translation boundaries; try a shorter prompt")
-        cursor = 0
-        parts = []
-        for m in matches:
-            parts.append(translated[cursor:m.start()].strip())
-            cursor = m.end()
-        parts.append(translated[cursor:].strip())
-        if len(parts) != len(batch) or not all(parts):
-            raise RuntimeError("Incomplete batch translation")
-        results.update(zip(batch, parts))
+    else:
+        translated = [provider(body, source, target) for body in pending]
+    if len(translated) != len(pending) or any(not isinstance(s, str) or not s.strip() for s in translated):
+        raise RuntimeError("Incomplete translation")
+    results = dict(zip(pending, translated))
     for index, left, body, right in slots:
-        out[index] = left + results[body] + right
+        out[index] = left + results[body].strip() + right
     return "".join(out)
 
 
@@ -233,6 +206,9 @@ async def translate_route(request):
         source = body.get("source", "auto")
         target = body.get("target", "en")
         words = body.get("protected_words", [])
+        translate_triggers = body.get("translate_triggers", False)
+        if not isinstance(translate_triggers, bool):
+            raise ValueError("Invalid translate_triggers setting")
         mode = body.get("provider", "google")
         device = body.get("device", "cpu")
         if mode not in ("google", "yandex", "plamo") or device not in ("cpu", "cuda"):
@@ -243,6 +219,8 @@ async def translate_route(request):
             raise ValueError("Unsupported language")
         if not isinstance(words, list) or len(words) > 256 or any(not isinstance(w, str) or len(w) > 256 for w in words):
             raise ValueError("Invalid protected trigger words")
+        if translate_triggers:
+            words = []
         if mode == "plamo" and (source == "uk" or target == "uk"):
             raise ValueError("Ukrainian is not officially supported by PLaMo; choose Google.")
         if mode == "yandex":
